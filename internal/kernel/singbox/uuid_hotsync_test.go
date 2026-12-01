@@ -36,6 +36,11 @@ func TestUUIDHotSync(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			// Successful handshakes register under the tracker lock before
+			// sending their echo. Observe that registration before hot sync.
+			if n := s.connTracker.ActiveCount(); n != 2 {
+				t.Fatalf("expected two tracked connections before hot sync, got %d", n)
+			}
 			old.Close()
 
 			rotated := model.UserSpec{ID: 1, UUID: newUUID, SpeedLimit: 12, DeviceLimit: 3}
@@ -59,6 +64,9 @@ func TestUUIDHotSync(t *testing.T) {
 					conn, err := dialUUIDHotSync(port, newUUID, dest)
 					if err != nil {
 						t.Fatalf("bookkeeping ahead: inbound still has the old UUID: %v", err)
+					}
+					if n := s.connTracker.ActiveCount(); n != 2 {
+						t.Fatalf("expected two tracked connections before the next update, got %d", n)
 					}
 					conn.Close()
 				}
@@ -85,18 +93,8 @@ func TestUUIDHotSync(t *testing.T) {
 				}
 				conn.Close()
 			}
-			if conn, err := dialUUIDHotSync(port, oldUUID, dest); err == nil {
-				conn.Close()
-				t.Fatal("revoked UUID can still establish a new connection")
-			}
 			if err := echoUUIDHotSync(stable); err != nil {
 				t.Fatalf("unrelated live connection interrupted: %v", err)
-			}
-			if n, err := s.AddUsers([]model.UserSpec{rotated}); n != 0 || err != nil {
-				t.Fatalf("duplicate counted as addition: %d, %v", n, err)
-			}
-			if n, err := s.AddUsers(nil); n != 0 || err != nil {
-				t.Fatalf("empty delta: %d, %v", n, err)
 			}
 			s.connTracker.usersMu.RLock()
 			gotMap := make(map[string]int)
@@ -107,7 +105,26 @@ func TestUUIDHotSync(t *testing.T) {
 			if !reflect.DeepEqual(gotMap, map[string]int{newUUID: 1, stableUUID: 2, freshUUID: 3, "1": 1, "2": 2, "3": 3}) {
 				t.Fatalf("stale traffic attribution: %v", gotMap)
 			}
+			// A rejected handshake never reaches the tracker, so do not
+			// mutate the authenticator again after this probe.
+			if conn, err := dialUUIDHotSync(port, oldUUID, dest); err == nil {
+				conn.Close()
+				t.Fatal("revoked UUID can still establish a new connection")
+			}
 		})
+	}
+}
+
+func TestAddUsersIgnoresDuplicateAndEmptyDelta(t *testing.T) {
+	users := []model.UserSpec{{ID: 1, UUID: "11111111-1111-1111-1111-111111111111"}}
+	s, _, _ := startUUIDHotSyncNode(t, users)
+	for _, delta := range [][]model.UserSpec{users, nil} {
+		if n, err := s.AddUsers(delta); n != 0 || err != nil {
+			t.Fatalf("AddUsers(%v) = %d, %v, want 0, nil", delta, n, err)
+		}
+	}
+	if !reflect.DeepEqual(s.users, users) {
+		t.Fatalf("repeated update changed user bookkeeping: %v", s.users)
 	}
 }
 
