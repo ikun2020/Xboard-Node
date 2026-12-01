@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -80,11 +81,13 @@ type Service struct {
 
 // pullResult carries the outcome of an async pullViaAPI back to the main goroutine.
 type pullResult struct {
-	config      *model.NodeSpec
-	users       []model.UserSpec
-	configHash  string
-	userHash    string
-	certChanged bool
+	config         *model.NodeSpec
+	users          []model.UserSpec
+	configHash     string
+	configBaseHash string
+	userHash       string
+	certChanged    bool
+	userRevision   uint64 // machine mailbox revision at the start of the request
 }
 
 // apiBackoff implements simple exponential backoff for API failures.
@@ -218,12 +221,11 @@ func (s *Service) Run(ctx context.Context) error {
 			s.reportDevices()
 
 		case <-pullTicker.C:
-			// When WebSocket is connected, skip REST polling entirely.
-			// Config/user updates arrive via WS push.
-			if s.wsClient != nil && s.wsClient.IsConnected() {
+			// Machine nodes also reconcile eligibility when the panel sends no
+			// push for an expiry, quota reset or renewal.
+			if s.machineMailbox == nil && s.wsClient != nil && s.wsClient.IsConnected() {
 				continue
 			}
-			nlog.Core().Debug("polling from API (ws not connected)")
 			s.pullViaAPIAsync(ctx)
 
 		case result := <-s.pullResults:
@@ -404,6 +406,11 @@ func (s *Service) drainMachineMailbox(ctx context.Context) {
 		return
 	}
 	state := s.machineMailbox.DrainIfReady()
+	if len(state.RevokedUsers) > 0 {
+		// A removal and renewal can arrive before the same drain. Retire the
+		// previous sessions before making the restored credentials usable.
+		s.applyUserUpdate(ctx, subtractUsers(s.lastUsers, state.RevokedUsers), "")
+	}
 	if state.HasConfig {
 		s.handleWSEvent(ctx, controlplane.Event{Type: controlplane.EventSyncConfig, Config: state.Config})
 	}
@@ -564,7 +571,7 @@ func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 			return
 		}
 		newHash := computeUserHash(event.Users)
-		if newHash == s.lastUserHash {
+		if newHash == s.lastUserHash && (len(event.Users) == 0 || s.kernel.IsRunning()) {
 			return
 		}
 		if s.nodeLog != nil {
@@ -609,6 +616,10 @@ func (s *Service) pullViaAPIAsync(ctx context.Context) {
 	}
 
 	currentConfigHash := s.lastConfigHash
+	var userRevision uint64
+	if s.machineMailbox != nil {
+		userRevision = s.machineMailbox.UserRevision()
+	}
 	certChanged := s.cert.CertRenewed()
 
 	go func() {
@@ -621,7 +632,7 @@ func (s *Service) pullViaAPIAsync(ctx context.Context) {
 		}
 		s.pullBackoff.onSuccess()
 
-		result := pullResult{certChanged: certChanged}
+		result := pullResult{certChanged: certChanged, userRevision: userRevision, configBaseHash: currentConfigHash}
 		if snapshot.Config != nil {
 			result.config = snapshot.Config
 			result.configHash = computeConfigHash(snapshot.Config)
@@ -631,7 +642,9 @@ func (s *Service) pullViaAPIAsync(ctx context.Context) {
 		}
 		if snapshot.Users != nil {
 			result.users = snapshot.Users
-			result.userHash = computeUserHash(snapshot.Users)
+			if s.machineMailbox == nil {
+				result.userHash = computeUserHash(snapshot.Users)
+			}
 		}
 
 		select {
@@ -651,7 +664,7 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 		configChanged = true
 	}
 
-	if result.config != nil {
+	if result.config != nil && (s.machineMailbox == nil || result.configBaseHash == s.lastConfigHash) {
 		if err := validateNodeRuntime(s.cfg, s.kernel.Protocols(), result.config, s.cert.TLSCert()); err != nil {
 			nlog.Core().Warn("runtime config validation failed", "error", err)
 			result.config = nil
@@ -672,8 +685,14 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 		}
 	}
 
-	if result.users != nil {
-		usersChanged := result.userHash != s.lastUserHash
+	if s.machineMailbox != nil {
+		if result.users != nil {
+			s.machineMailbox.ApplyPolledUsers(result.userRevision, result.users)
+		}
+		s.drainMachineMailbox(ctx)
+	} else if result.users != nil {
+		usersChanged := result.userHash != s.lastUserHash ||
+			(s.cfg.Panel.MachineID > 0 && len(result.users) > 0 && !s.kernel.IsRunning())
 
 		if usersChanged && !configChanged {
 			s.applyUserUpdate(ctx, result.users, result.userHash)
@@ -684,6 +703,10 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 
 	if configChanged {
 		s.applyChanges(ctx, true, false)
+	} else if result.users == nil && s.cfg.Panel.MachineID > 0 && len(s.lastUsers) > 0 && !s.kernel.IsRunning() {
+		// The panel can return 304 after a transient start failure. Retry
+		// using the most recent eligible set (including pending WS changes).
+		s.applyUserUpdate(ctx, s.lastUsers, "")
 	}
 }
 
@@ -702,7 +725,7 @@ func (s *Service) prepareUserState(users []model.UserSpec) (prevUsers []model.Us
 	}
 
 	s.metricsMu.RLock()
-	prevUsers = append([]model.UserSpec(nil), s.lastUsers...)
+	prevUsers = slices.Clone(s.lastUsers)
 	s.metricsMu.RUnlock()
 	prevHash = s.lastUserHash
 
@@ -710,7 +733,7 @@ func (s *Service) prepareUserState(users []model.UserSpec) (prevUsers []model.Us
 	s.speedTracker.UpdateBuckets()
 
 	s.metricsMu.Lock()
-	s.lastUsers = append([]model.UserSpec(nil), users...)
+	s.lastUsers = slices.Clone(users)
 	s.metricsMu.Unlock()
 	s.lastUserHash = computeUserHash(users)
 	return prevUsers, prevHash
@@ -723,7 +746,7 @@ func (s *Service) restoreUserState(users []model.UserSpec, hash string) {
 	s.limiter.UpdateUsers(users)
 	s.speedTracker.UpdateBuckets()
 	s.metricsMu.Lock()
-	s.lastUsers = append([]model.UserSpec(nil), users...)
+	s.lastUsers = slices.Clone(users)
 	s.metricsMu.Unlock()
 	s.lastUserHash = hash
 }
@@ -751,36 +774,48 @@ func (s *Service) startKernel(nc *model.NodeSpec, users []model.UserSpec) bool {
 	return true
 }
 
-// ensureRunning starts the kernel if it is not running and there are users +
-// config available. Returns true if the kernel is running afterwards.
-func (s *Service) ensureRunning() bool {
-	if s.kernel.IsRunning() {
-		return true
-	}
-	if len(s.lastUsers) > 0 && s.lastConfig != nil {
-		return s.startKernel(s.lastConfig, s.lastUsers)
-	}
-	return false
-}
-
 // ─── User update entry points ───────────────────────────────────────────────
 
 // applyUserUpdate replaces the full user set and hot-swaps the kernel.
 // Called from WS sync.users and REST polling.
 func (s *Service) applyUserUpdate(ctx context.Context, users []model.UserSpec, newHash string) {
-	if !s.ensureRunning() {
-		return
-	}
-
 	prevUsers, prevHash := s.prepareUserState(users)
-	added, removed, err := s.kernel.UpdateUsers(users)
-	if err != nil {
-		nlog.Core().Warn(fmt.Sprintf("UpdateUsers failed, restarting kernel: %v", err))
-		if !s.startKernel(s.lastConfig, users) {
-			s.restoreUserState(prevUsers, prevHash)
+	if !s.kernel.IsRunning() {
+		if len(users) > 0 && s.lastConfig != nil {
+			if s.appliedState.Config == nil {
+				s.applyRemoteOverrides(ctx, s.lastConfig)
+			}
+			if !s.startKernel(s.lastConfig, users) && s.cfg.Panel.MachineID == 0 {
+				s.restoreUserState(prevUsers, prevHash)
+			}
 		}
 		return
 	}
+	added, removed, err := s.kernel.UpdateUsers(users)
+	if len(users) == 0 && (err != nil || s.cfg.Panel.MachineID > 0) {
+		// Revoke the live streams first, then close the node listener and any
+		// idle transports (some protocols accept anonymous clients with no users).
+		if err != nil {
+			nlog.Core().Warn("could not hot-revoke all users, stopping kernel", "error", err)
+		}
+		s.kernel.Stop()
+		s.appliedState.Users = nil
+		return
+	}
+	if err != nil {
+		nlog.Core().Warn(fmt.Sprintf("UpdateUsers failed, restarting kernel: %v", err))
+		if !s.startKernel(s.lastConfig, users) {
+			if s.cfg.Panel.MachineID > 0 {
+				// Keep the desired list for retry; stale sessions must not survive.
+				s.kernel.Stop()
+				s.appliedState.Users = nil
+			} else {
+				s.restoreUserState(prevUsers, prevHash)
+			}
+		}
+		return
+	}
+	s.appliedState.Users = users
 	if newHash != "" {
 		s.lastUserHash = newHash
 	}
@@ -800,7 +835,8 @@ func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers 
 		}
 		merged := mergeUsers(s.lastUsers, deltaUsers)
 
-		if !s.ensureRunning() {
+		if !s.kernel.IsRunning() {
+			s.applyUserUpdate(ctx, merged, "")
 			return
 		}
 

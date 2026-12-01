@@ -289,3 +289,21 @@ func TestWSClient_UserDeltaEvent(t *testing.T) {
 		t.Errorf("unexpected DeltaUsers: %+v", received[0].DeltaUsers)
 	}
 }
+
+func TestWSClientEmptyUserSnapshot(t *testing.T) {
+	var received []WSEvent
+	ws := &WSClient{onEvent: func(event WSEvent) { received = append(received, event) }}
+	for _, data := range []string{
+		`{"node_id":19}`, `{"users":null}`, `{"users":{}}`, `{"users":""}`,
+		`{"users":[null]}`, `{"users":[{}]}`, `{"users":`,
+	} {
+		ws.handleMessage(wsMessage{Event: WSEventSyncUsers, Data: json.RawMessage(data)})
+		if len(received) != 0 {
+			t.Fatalf("invalid snapshot %s produced an event", data)
+		}
+	}
+	ws.handleMessage(wsMessage{Event: WSEventSyncUsers, Data: json.RawMessage(`{"node_id":"19","users":[]}`)})
+	if len(received) != 1 || received[0].NodeID != 19 || received[0].Users == nil || len(received[0].Users) != 0 {
+		t.Fatalf("expected an explicit empty snapshot for node 19, got %+v", received)
+	}
+}

@@ -255,13 +255,25 @@ func (c *Client) GetConfig() (*NodeConfig, error) {
 
 // GetUsers fetches available users. Returns nil if not modified (304).
 func (c *Client) GetUsers() ([]User, error) {
-	resp, err := c.doRequest("GET", c.userPath(), nil, c.userETag)
+	return c.getUsers(c.userETag)
+}
+
+// GetUsersSnapshot requests an unconditional user snapshot after a WS change.
+func (c *Client) GetUsersSnapshot() ([]User, error) {
+	return c.getUsers("")
+}
+
+func (c *Client) getUsers(etag string) ([]User, error) {
+	resp, err := c.doRequest("GET", c.userPath(), nil, etag)
 	if err != nil {
 		return nil, fmt.Errorf("get users: %w", err)
 	}
 	defer drainAndClose(resp.Body)
 
 	if resp.StatusCode == http.StatusNotModified {
+		if etag == "" {
+			return nil, fmt.Errorf("unexpected 304 for unconditional user request")
+		}
 		return nil, nil
 	}
 	if resp.StatusCode != http.StatusOK {
@@ -273,11 +285,24 @@ func (c *Client) GetUsers() ([]User, error) {
 	if err := json.NewDecoder(resp.Body).Decode(&usersResp); err != nil {
 		return nil, fmt.Errorf("decode: %w", err)
 	}
-
-	if etag := resp.Header.Get("ETag"); etag != "" {
-		c.userETag = etag
+	if err := validateUserSnapshot(usersResp.Users); err != nil {
+		return nil, err
 	}
+
+	c.userETag = resp.Header.Get("ETag")
 	return usersResp.Users, nil
+}
+
+func validateUserSnapshot(users []User) error {
+	if users == nil {
+		return fmt.Errorf("users array is missing or null")
+	}
+	for i, user := range users {
+		if user.ID <= 0 || user.UUID == "" {
+			return fmt.Errorf("users[%d] requires a positive id and a credential", i)
+		}
+	}
+	return nil
 }
 
 // PushTraffic submits per-user traffic data

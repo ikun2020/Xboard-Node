@@ -19,6 +19,7 @@ type MachinePanelControlPlane struct {
 	kcfg   config.KernelConfig
 	push   PushClient // virtual push client from WS mux (may be nil)
 
+	mailbox    *NodeMailbox
 	registerFn func(statuses chan<- StatusChange) *NodeMailbox
 }
 
@@ -72,7 +73,7 @@ func (p *MachinePanelControlPlane) Initial(
 	if configSnapshot == nil {
 		return Bootstrap{}, fmt.Errorf("machine initial config is nil")
 	}
-	users, err := p.client.GetUsers()
+	users, err := p.client.GetUsersSnapshot()
 	if err != nil {
 		return Bootstrap{}, fmt.Errorf("machine initial users: %w", err)
 	}
@@ -88,6 +89,7 @@ func (p *MachinePanelControlPlane) Initial(
 	if p.push != nil {
 		if p.registerFn != nil {
 			bootstrap.Mailbox = p.registerFn(statuses)
+			p.mailbox = bootstrap.Mailbox
 		}
 		bootstrap.Push = p.push
 	}
@@ -100,10 +102,6 @@ func (p *MachinePanelControlPlane) Poll(ctx context.Context) (Snapshot, error) {
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("machine poll config: %w", err)
 	}
-	users, err := p.client.GetUsers()
-	if err != nil {
-		return Snapshot{}, fmt.Errorf("machine poll users: %w", err)
-	}
 	select {
 	case <-ctx.Done():
 		return Snapshot{}, ctx.Err()
@@ -113,7 +111,25 @@ func (p *MachinePanelControlPlane) Poll(ctx context.Context) (Snapshot, error) {
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("machine poll normalize: %w", err)
 	}
-	return Snapshot{Config: nodeSpec, Users: model.UserSpecsFromPanel(users)}, nil
+	users, err := p.pollUsers()
+	if err != nil {
+		return Snapshot{}, fmt.Errorf("machine poll users: %w", err)
+	}
+	return Snapshot{Config: nodeSpec, Users: users}, nil
+}
+
+func (p *MachinePanelControlPlane) pollUsers() ([]model.UserSpec, error) {
+	getUsers := p.client.GetUsers
+	// A validator from before a WS push cannot validate the newer mailbox
+	// state. Resume conditional requests once a full snapshot is accepted.
+	if p.mailbox != nil && p.mailbox.needsFreshUserPoll() {
+		getUsers = p.client.GetUsersSnapshot
+	}
+	users, err := getUsers()
+	if err != nil {
+		return nil, err
+	}
+	return model.UserSpecsFromPanel(users), nil
 }
 
 func (p *MachinePanelControlPlane) Discover(

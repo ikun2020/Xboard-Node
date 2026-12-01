@@ -40,6 +40,12 @@ func TestAnyTLSRemovedUserCannotReuseSession(t *testing.T) {
 			keptSession := newAnyTLSRevokeSession(t, addr, kept.UUID)
 			old := requireAnyTLSRevokeStream(t, oldSession, target)
 			other := requireAnyTLSRevokeStream(t, keptSession, target)
+			// Complete a TLS handshake without opening a single mux stream.
+			// Clearing the entire list must retire even this transport.
+			var idle net.Conn
+			if mode == "empty" {
+				idle = dialAnyTLSRevoke(t, addr, removed.UUID)
+			}
 
 			var err error
 			switch mode {
@@ -48,7 +54,7 @@ func TestAnyTLSRemovedUserCannotReuseSession(t *testing.T) {
 			case "full":
 				_, _, err = s.UpdateUsers([]model.UserSpec{kept})
 			case "empty":
-				_, _, err = s.UpdateUsers(nil)
+				_, _, err = s.UpdateUsers([]model.UserSpec{})
 			case "rotate":
 				_, err = s.AddUsers([]model.UserSpec{{ID: removed.ID, UUID: "33333333-3333-3333-3333-333333333333"}})
 			}
@@ -74,6 +80,7 @@ func TestAnyTLSRemovedUserCannotReuseSession(t *testing.T) {
 				requireAnyTLSRevokeStream(t, keptSession, target)
 			} else {
 				requireAnyTLSRevokeClose(t, other, "other user's stream after clearing the user list")
+				requireAnyTLSRevokeClose(t, idle, "idle transport after clearing the user list")
 			}
 
 			// Restoring eligibility must work without restarting the node.
@@ -81,6 +88,13 @@ func TestAnyTLSRemovedUserCannotReuseSession(t *testing.T) {
 				t.Fatal(err)
 			}
 			requireAnyTLSRevokeStream(t, newAnyTLSRevokeSession(t, addr, removed.UUID), target)
+			if !oldSession.IsClosed() {
+				t.Fatal("restoring the same credential left the old authenticated session open")
+			}
+			if stream, err := oldSession.OpenStream(); err == nil {
+				stream.Close()
+				t.Fatal("renewed user opened a stream without reauthenticating")
+			}
 			if s.box != instance {
 				t.Fatal("user update restarted the kernel")
 			}

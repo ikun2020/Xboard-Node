@@ -99,6 +99,7 @@ func (f *fakeKernel) ClearGlobalDevices() {}
 func newTestService(k *fakeKernel) *Service {
 	sharedLimiter := limiter.New()
 	s := &Service{
+		cfg:          &config.Config{},
 		kernel:       k,
 		limiter:      sharedLimiter,
 		speedTracker: limiter.NewSpeedTracker(sharedLimiter),

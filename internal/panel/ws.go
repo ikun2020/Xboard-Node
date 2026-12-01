@@ -358,20 +358,17 @@ func (w *WSClient) handleDataEvent(msg wsMessage) {
 	var event WSEvent
 	event.Type = msg.Event
 
-	// Helper to unmarshal and decode with weak Typing
-	decodeData := func(data []byte, target interface{}) error {
-		var raw map[string]interface{}
-		if err := json.Unmarshal(data, &raw); err != nil {
-			return err
-		}
-		return decodeWeakRaw(raw, target)
+	var raw map[string]interface{}
+	if err := json.Unmarshal(msg.Data, &raw); err != nil {
+		nlog.Core().Warn("ws: invalid event payload", "event", msg.Event, "error", err)
+		return
 	}
 
 	switch msg.Event {
 	case WSEventSyncConfig:
 		nlog.Core().Debug("ws sync config event received")
 		var p syncConfigPayload
-		if err := decodeData(msg.Data, &p); err != nil {
+		if err := decodeWeakRaw(raw, &p); err != nil {
 			nlog.Core().Warn("ws: cannot decode config payload", "error", err)
 			return
 		}
@@ -388,13 +385,19 @@ func (w *WSClient) handleDataEvent(msg wsMessage) {
 
 	case WSEventSyncUsers:
 		nlog.Core().Debug("ws sync users event received")
+		// Weak decoding can turn an empty object or string into an empty
+		// slice. Only an explicit JSON array can revoke the entire list.
+		if _, ok := raw["users"].([]interface{}); !ok {
+			nlog.Core().Warn("ws: users payload requires an array")
+			return
+		}
 		var p syncUsersPayload
-		if err := decodeData(msg.Data, &p); err != nil {
+		if err := decodeWeakRaw(raw, &p); err != nil {
 			nlog.Core().Warn("ws: cannot decode users payload", "error", err)
 			return
 		}
-		if len(p.Users) == 0 {
-			nlog.Core().Warn("ws: users payload empty")
+		if err := validateUserSnapshot(p.Users); err != nil {
+			nlog.Core().Warn("ws: invalid users payload", "error", err)
 			return
 		}
 		event.Users = p.Users
@@ -403,7 +406,7 @@ func (w *WSClient) handleDataEvent(msg wsMessage) {
 	case WSEventSyncUserDelta:
 		nlog.Core().Debug("ws sync user delta event received")
 		var p syncUserDeltaPayload
-		if err := decodeData(msg.Data, &p); err != nil {
+		if err := decodeWeakRaw(raw, &p); err != nil {
 			nlog.Core().Warn("ws: cannot decode user delta payload", "error", err)
 			return
 		}
@@ -422,7 +425,7 @@ func (w *WSClient) handleDataEvent(msg wsMessage) {
 	case WSEventSyncDevices:
 		nlog.Core().Debug("ws sync devices event received")
 		var p syncDevicesPayload
-		if err := decodeData(msg.Data, &p); err != nil {
+		if err := decodeWeakRaw(raw, &p); err != nil {
 			nlog.Core().Warn("ws: cannot decode devices payload", "error", err)
 			return
 		}
@@ -432,7 +435,7 @@ func (w *WSClient) handleDataEvent(msg wsMessage) {
 	case WSEventSyncNodes:
 		nlog.Core().Info("ws sync nodes event received (machine node list changed)")
 		var p syncNodesPayload
-		if err := decodeData(msg.Data, &p); err != nil {
+		if err := decodeWeakRaw(raw, &p); err != nil {
 			nlog.Core().Warn("ws: cannot decode nodes payload", "error", err)
 			return
 		}

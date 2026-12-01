@@ -157,6 +157,11 @@ func TestMergeUsersByIDDeduplicatesWithoutMutatingInputs(t *testing.T) {
 
 func startUUIDHotSyncNode(t *testing.T, users []model.UserSpec) (*SingBox, int, *net.TCPAddr) {
 	t.Helper()
+	return startVLESSTransportNode(t, users, "tcp")
+}
+
+func startVLESSTransportNode(t *testing.T, users []model.UserSpec, transport string) (*SingBox, int, *net.TCPAddr) {
+	t.Helper()
 	echo, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -178,7 +183,7 @@ func startUUIDHotSyncNode(t *testing.T, users []model.UserSpec) (*SingBox, int, 
 	port := reserved.Addr().(*net.TCPAddr).Port
 	reserved.Close()
 	s := New(config.KernelConfig{Type: "singbox", LogLevel: "error"})
-	nc := &model.NodeSpec{Protocol: "vless", ListenIP: "127.0.0.1", ServerPort: port, Network: "tcp",
+	nc := &model.NodeSpec{Protocol: "vless", ListenIP: "127.0.0.1", ServerPort: port, Network: transport,
 		CustomRoutes: []map[string]any{{"ip_cidr": []string{"127.0.0.0/8"}, "outbound": "direct"}}}
 	if err := s.Start(nc, users, kernel.TLSCert{}); err != nil {
 		t.Fatal(err)

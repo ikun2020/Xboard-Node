@@ -160,7 +160,9 @@ func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ker
 	x.mu.Unlock()
 
 	// ── Phase 5: Recycle old (background, non-blocking) ─────────────────
-	closeOld(old, oldLD)
+	if old != nil {
+		go closeInstance(old, oldLD, 5*time.Minute)
+	}
 
 	x.updateDispatcherLimits(users)
 	x.updateBandwidthLimits(users)
@@ -207,10 +209,9 @@ func (x *Xray) Stop() {
 	x.limitDispatcher = nil
 	x.mu.Unlock()
 
-	if ld != nil {
-		drainConns(ld, drainTimeout)
-	}
-	closeOld(inst, ld)
+	// A renewed machine user can start this node again on the same port
+	// immediately after Stop returns.
+	closeInstance(inst, ld, drainTimeout)
 }
 
 func (x *Xray) IsRunning() bool { return x.running.Load() }
@@ -674,31 +675,23 @@ func startWithTimeout(inst *xrayCore.Instance, timeout time.Duration) error {
 	}
 }
 
-// closeOld shuts down a previously running instance and its dispatcher.
-// Recycling happens in a background goroutine to prevent the main thread
-// from blocking on slow connection draining, enabling "hitless" reload.
-func closeOld(inst *xrayCore.Instance, ld *LimitDispatcher) {
+func closeInstance(inst *xrayCore.Instance, ld *LimitDispatcher, timeout time.Duration) {
 	if inst == nil {
 		return
 	}
-	go func() {
-		// 1. Drain connections gracefully (best effort, e.g. 5 minutes)
-		// We use a much longer timeout here than the default Stop() because
-		// it's running in background and doesn't block new user connections.
-		if ld != nil {
-			drainConns(ld, 5*time.Minute)
-		}
-		// 2. Hard close
-		inst.Close()
-		if ld != nil {
-			ld.ResetConns()
-		}
-		nlog.Core().Debug("xray: old instance recycled")
-	}()
+	if ld != nil {
+		drainConns(ld, timeout)
+	}
+	if err := inst.Close(); err != nil {
+		nlog.Core().Warn("xray: close instance", "error", err)
+	}
+	if ld != nil {
+		ld.ResetConns()
+	}
 }
 
 // drainConns waits up to timeout for the dispatcher's active connections to
-// reach zero. Used only during graceful Stop, not during hot-reload.
+// reach zero.
 func drainConns(ld *LimitDispatcher, timeout time.Duration) {
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
