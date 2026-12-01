@@ -8,10 +8,12 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -53,29 +55,25 @@ func TestAnyTLSRemovedUserCannotReuseSession(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := echoUUIDHotSync(old); err == nil {
-				t.Error("removed user's existing AnyTLS stream still relays traffic")
-			}
+			requireAnyTLSRevokeClose(t, old, "removed user's existing stream")
 			if stream, err := openAnyTLSRevokeStream(oldSession, target); err == nil {
-				if echoUUIDHotSync(stream) == nil {
-					t.Error("removed user can open a new stream on the old AnyTLS session")
-				}
-				stream.Close()
+				defer stream.Close()
+				requireAnyTLSRevokeClose(t, stream, "new stream on the removed user's old session")
+			} else if !oldSession.IsClosed() || !isAnyTLSRevokeClose(err) {
+				t.Fatalf("old session did not explicitly reject the new stream: %v", err)
 			}
-			freshSession := newAnyTLSRevokeSession(t, addr, removed.UUID)
-			if stream, err := openAnyTLSRevokeStream(freshSession, target); err == nil {
-				if echoUUIDHotSync(stream) == nil {
-					t.Error("removed user can authenticate a new AnyTLS session")
-				}
-				stream.Close()
-			}
+			// An invalid credential is rejected before the mux protocol starts.
+			// Read the close directly over TLS, without racing a client stream
+			// write against the AnyTLS receive loop shutting that session down.
+			fresh := dialAnyTLSRevoke(t, addr, removed.UUID)
+			requireAnyTLSRevokeClose(t, fresh, "connection using a revoked credential")
 			if mode != "empty" {
 				if err := echoUUIDHotSync(other); err != nil {
 					t.Fatalf("remaining user's stream was interrupted: %v", err)
 				}
 				requireAnyTLSRevokeStream(t, keptSession, target)
-			} else if echoUUIDHotSync(other) == nil {
-				t.Error("empty user list did not revoke all streams")
+			} else {
+				requireAnyTLSRevokeClose(t, other, "other user's stream after clearing the user list")
 			}
 
 			// Restoring eligibility must work without restarting the node.
@@ -147,7 +145,7 @@ func anyTLSRevokeCert(t *testing.T) kernel.TLSCert {
 		KeyPEM: pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})}
 }
 
-func newAnyTLSRevokeSession(t *testing.T, addr, password string) *session.Session {
+func dialAnyTLSRevoke(t *testing.T, addr, password string) net.Conn {
 	t.Helper()
 	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 3 * time.Second}, "tcp", addr,
 		&tls.Config{InsecureSkipVerify: true}) // Local test certificate only.
@@ -159,15 +157,43 @@ func newAnyTLSRevokeSession(t *testing.T, addr, password string) *session.Sessio
 	if _, err := conn.Write(append(hash[:], 0, 0)); err != nil {
 		t.Fatal(err)
 	}
-	var scheme atomic.TypedValue[*padding.PaddingFactory]
-	padding.UpdatePaddingScheme(padding.DefaultPaddingScheme, &scheme)
-	s := session.NewClientSession(conn, &scheme, singLog.NewNOPFactory().Logger())
-	s.Run()
-	t.Cleanup(func() { s.Close() })
-	return s
+	return conn
 }
 
-func openAnyTLSRevokeStream(s *session.Session, target singM.Socksaddr) (net.Conn, error) {
+type anyTLSRevokeSession struct {
+	*session.Session
+	transport *anyTLSRevokeTransport
+}
+
+// sing-anytls v0.0.11 can update a client's stream close state concurrently
+// with Write. Hold a rejection response until the destination write that
+// caused it has finished. A blocked socket read does not hold the mutex.
+type anyTLSRevokeTransport struct {
+	net.Conn
+	replyMu sync.Mutex
+}
+
+func (c *anyTLSRevokeTransport) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	c.replyMu.Lock()
+	c.replyMu.Unlock()
+	return n, err
+}
+
+func newAnyTLSRevokeSession(t *testing.T, addr, password string) *anyTLSRevokeSession {
+	t.Helper()
+	transport := &anyTLSRevokeTransport{Conn: dialAnyTLSRevoke(t, addr, password)}
+	var scheme atomic.TypedValue[*padding.PaddingFactory]
+	padding.UpdatePaddingScheme(padding.DefaultPaddingScheme, &scheme)
+	s := session.NewClientSession(transport, &scheme, singLog.NewNOPFactory().Logger())
+	s.Run()
+	t.Cleanup(func() { s.Close() })
+	return &anyTLSRevokeSession{Session: s, transport: transport}
+}
+
+func openAnyTLSRevokeStream(s *anyTLSRevokeSession, target singM.Socksaddr) (net.Conn, error) {
+	s.transport.replyMu.Lock()
+	defer s.transport.replyMu.Unlock()
 	stream, err := s.OpenStream()
 	if err != nil {
 		return nil, err
@@ -180,7 +206,7 @@ func openAnyTLSRevokeStream(s *session.Session, target singM.Socksaddr) (net.Con
 	return stream, nil
 }
 
-func requireAnyTLSRevokeStream(t *testing.T, s *session.Session, target singM.Socksaddr) net.Conn {
+func requireAnyTLSRevokeStream(t *testing.T, s *anyTLSRevokeSession, target singM.Socksaddr) net.Conn {
 	t.Helper()
 	stream, err := openAnyTLSRevokeStream(s, target)
 	if err != nil {
@@ -191,4 +217,22 @@ func requireAnyTLSRevokeStream(t *testing.T, s *session.Session, target singM.So
 		t.Fatalf("AnyTLS echo failed: %v", err)
 	}
 	return stream
+}
+
+func requireAnyTLSRevokeClose(t *testing.T, conn net.Conn, subject string) {
+	t.Helper()
+	if err := conn.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		if isAnyTLSRevokeClose(err) {
+			return // The receive loop has already observed the close.
+		}
+		t.Fatalf("set read deadline for %s: %v", subject, err)
+	}
+	var data [1]byte
+	if n, err := conn.Read(data[:]); n != 0 || !isAnyTLSRevokeClose(err) {
+		t.Fatalf("%s did not close: read %d byte(s), error %v", subject, n, err)
+	}
+}
+
+func isAnyTLSRevokeClose(err error) bool {
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrClosedPipe) || errors.Is(err, net.ErrClosed)
 }
