@@ -90,7 +90,7 @@ func (x *Xray) Capabilities() kernel.Capabilities {
 		BuiltInTrafficStats:  true,
 		AliveIPTracking:      true,
 		ForceCloseConnection: false,
-		ForceCloseUser:       false,
+		ForceCloseUser:       true,
 	}
 }
 
@@ -303,26 +303,16 @@ func (x *Xray) AddUsers(users []model.UserSpec) (int, error) {
 		x.mu.Unlock()
 		return 0, fmt.Errorf("not running")
 	}
-
-	// Merge: overwrite existing users' properties, collect truly new ones.
-	userMap := make(map[int]model.UserSpec, len(x.users))
-	for _, u := range x.users {
-		userMap[u.ID] = u
-	}
-	var toAdd []model.UserSpec
-	for _, u := range users {
-		if _, exists := userMap[u.ID]; !exists {
-			toAdd = append(toAdd, u)
-		}
-		userMap[u.ID] = u // always overwrite properties
-	}
-	merged := make([]model.UserSpec, 0, len(userMap))
-	for _, u := range userMap {
-		merged = append(merged, u)
+	if len(users) == 0 {
+		x.mu.Unlock()
+		return 0, nil
 	}
 
-	if len(toAdd) == 0 {
-		// No new kernel users, but properties (limits) may have changed.
+	merged := kernel.MergeUsersByID(x.users, users)
+	toAdd, toRemove := kernel.UserDiff(x.users, merged)
+
+	if len(toAdd) == 0 && len(toRemove) == 0 {
+		// No new kernel users or UUID changes, but limits may have changed.
 		x.users = merged
 		x.mu.Unlock()
 		x.updateDispatcherLimits(merged)
@@ -344,30 +334,10 @@ func (x *Xray) AddUsers(users []model.UserSpec) (int, error) {
 
 	proto := x.protocol
 	nc := x.nodeConfig
+	ld := x.limitDispatcher
 	x.mu.Unlock()
 
-	ctx := context.Background()
-	added := 0
-	for _, u := range toAdd {
-		mu, err := toMemoryUser(proto, nc, u)
-		if err != nil {
-			nlog.Core().Warn("xray: skip user, cannot build account", "user", u.ID, "error", err)
-			continue
-		}
-		if err := um.AddUser(ctx, mu); err != nil {
-			nlog.Core().Warn("xray: AddUser failed", "user", u.ID, "error", err)
-			continue
-		}
-		added++
-	}
-
-	// Update bookkeeping with full merged list (new users + updated properties).
-	x.mu.Lock()
-	x.users = merged
-	x.mu.Unlock()
-	x.updateDispatcherLimits(merged)
-	x.updateBandwidthLimits(merged)
-
+	added := x.applyUserManagerDiff(um, ld, proto, nc, toRemove, toAdd, merged, "AddUsers")
 	nlog.Core().Info("xray: users added via UserManager", "added", added, "total", len(merged))
 	return added, nil
 }
@@ -467,36 +437,62 @@ func (x *Xray) UpdateUsers(users []model.UserSpec) (added, removed int, err erro
 
 	proto := x.protocol
 	nc := x.nodeConfig
+	ld := x.limitDispatcher
 	x.mu.Unlock()
 
-	ctx := context.Background()
-
-	// Remove first, then add (order matters for UUID changes on same ID)
-	for _, u := range toRemove {
-		email := userEmail(u.ID)
-		if err := um.RemoveUser(ctx, email); err != nil {
-			nlog.Core().Debug("xray: RemoveUser skipped in UpdateUsers", "user", u.ID, "error", err)
-		}
-	}
-	for _, u := range toAdd {
-		mu, err := toMemoryUser(proto, nc, u)
-		if err != nil {
-			nlog.Core().Warn("xray: skip user in UpdateUsers", "user", u.ID, "error", err)
-			continue
-		}
-		if err := um.AddUser(ctx, mu); err != nil {
-			nlog.Core().Warn("xray: AddUser failed in UpdateUsers", "user", u.ID, "error", err)
-		}
-	}
-
-	x.mu.Lock()
-	x.users = users
-	x.mu.Unlock()
-	x.updateDispatcherLimits(users)
-	x.updateBandwidthLimits(users)
+	x.applyUserManagerDiff(um, ld, proto, nc, toRemove, toAdd, users, "UpdateUsers")
 
 	nlog.Core().Info("xray: users updated via UserManager", "added", added, "removed", removed, "total", len(users))
 	return
+}
+
+func (x *Xray) applyUserManagerDiff(
+	um xrayProxy.UserManager,
+	ld *LimitDispatcher,
+	proto string,
+	nc *model.NodeSpec,
+	toRemove, toAdd, nextUsers []model.UserSpec,
+	caller string,
+) int {
+	ctx := context.Background()
+
+	// Remove first, then add (order matters for UUID changes on same ID).
+	for _, u := range toRemove {
+		email := userEmail(u.ID)
+		if err := um.RemoveUser(ctx, email); err != nil {
+			nlog.Core().Debug("xray: RemoveUser skipped", "caller", caller, "user", u.ID, "error", err)
+		}
+	}
+
+	// Revoke live links of UUID-rotated users before re-adding the same email,
+	// because UpdateLimits keys eligibility by panel user ID email and would keep
+	// sessions authenticated under the old UUID alive.
+	if ld != nil {
+		for _, uid := range kernel.RotatedUserIDs(toAdd, toRemove) {
+			ld.CloseByEmail(userEmail(uid))
+		}
+	}
+
+	added := 0
+	for _, u := range toAdd {
+		mu, err := toMemoryUser(proto, nc, u)
+		if err != nil {
+			nlog.Core().Warn("xray: skip user, cannot build account", "caller", caller, "user", u.ID, "error", err)
+			continue
+		}
+		if err := um.AddUser(ctx, mu); err != nil {
+			nlog.Core().Warn("xray: AddUser failed", "caller", caller, "user", u.ID, "error", err)
+			continue
+		}
+		added++
+	}
+
+	x.mu.Lock()
+	x.users = nextUsers
+	x.mu.Unlock()
+	x.updateDispatcherLimits(nextUsers)
+	x.updateBandwidthLimits(nextUsers)
+	return added
 }
 
 var _ kernel.Kernel = (*Xray)(nil)

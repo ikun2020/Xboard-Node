@@ -444,33 +444,25 @@ func (s *SingBox) AddUsers(users []model.UserSpec) (int, error) {
 		return 0, nil
 	}
 
-	merged := mergeUsersByID(s.users, users)
-	toAdd, _ := kernel.UserDiff(s.users, merged)
+	merged := kernel.MergeUsersByID(s.users, users)
+	toAdd, toRemove := kernel.UserDiff(s.users, merged)
 	// Reapply even when bookkeeping already matches: a repeated delta can
 	// reconcile an authenticator that still holds the previous credentials.
 	if err := s.reloadInboundsLocked(merged); err != nil {
 		return 0, err
 	}
+	s.revokeRotatedNumericUsers(kernel.RotatedUserIDs(toAdd, toRemove))
 	s.users = merged
 	return len(toAdd), nil
 }
 
-// mergeUsersByID preserves unaffected users and applies the last update per ID.
-// The returned slice never aliases either input.
-func mergeUsersByID(base, delta []model.UserSpec) []model.UserSpec {
-	merged := make([]model.UserSpec, 0, len(base)+len(delta))
-	index := make(map[int]int, len(base)+len(delta))
-	for _, users := range [][]model.UserSpec{base, delta} {
-		for _, u := range users {
-			if i, ok := index[u.ID]; ok {
-				merged[i] = u
-			} else {
-				index[u.ID] = len(merged)
-				merged = append(merged, u)
-			}
-		}
+func (s *SingBox) revokeRotatedNumericUsers(rotated []int) {
+	if s.connTracker == nil {
+		return
 	}
-	return merged
+	for _, uid := range rotated {
+		s.connTracker.CloseByUser(strconv.Itoa(uid))
+	}
 }
 
 // RemoveUsers hot-swaps users out of running inbounds and revokes their live
@@ -531,6 +523,7 @@ func (s *SingBox) UpdateUsers(users []model.UserSpec) (added, removed int, err e
 	if err = s.reloadInboundsLocked(users); err != nil {
 		return 0, 0, err
 	}
+	s.revokeRotatedNumericUsers(kernel.RotatedUserIDs(toAdd, toRemove))
 	s.users = users
 	return
 }
