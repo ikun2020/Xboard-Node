@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"sync"
 	"time"
 
@@ -141,6 +142,7 @@ func (s *SingBox) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls 
 
 	// Fresh tracker on full restart.
 	s.connTracker = NewConnTracker(0)
+	s.connTracker.SetManagedInbound(inboundTag(nodeConfig))
 	s.connTracker.SetUserMap(buildUserMap(users))
 	if s.speedLimitFunc != nil {
 		s.connTracker.SetSpeedLimitFunc(s.speedLimitFunc)
@@ -304,6 +306,7 @@ func (s *SingBox) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls
 	// Trackers remain registered on the Router (which survives ReloadUsers).
 	// Only update the user map — do NOT re-register or traffic is double-counted.
 	if s.connTracker != nil {
+		s.connTracker.SetManagedInbound(inboundTag(nodeConfig))
 		s.connTracker.SetUserMap(buildUserMap(users))
 	}
 
@@ -427,6 +430,8 @@ func (s *SingBox) ClearGlobalDevices() {
 // ─── User management (non-disruptive) ───────────────────────────────────────
 
 // AddUsers hot-swaps users into running inbounds. Zero connection disruption.
+// A subscription reset retains the panel ID but changes its UUID. Merge by ID
+// and reapply the full set so the runtime authenticator receives that change.
 func (s *SingBox) AddUsers(users []model.UserSpec) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -435,21 +440,14 @@ func (s *SingBox) AddUsers(users []model.UserSpec) (int, error) {
 		return 0, fmt.Errorf("not running")
 	}
 
-	existing := make(map[int]struct{}, len(s.users))
-	for _, u := range s.users {
-		existing[u.ID] = struct{}{}
-	}
-	var toAdd []model.UserSpec
-	for _, u := range users {
-		if _, dup := existing[u.ID]; !dup {
-			toAdd = append(toAdd, u)
-		}
-	}
-	if len(toAdd) == 0 {
+	if len(users) == 0 {
 		return 0, nil
 	}
 
-	merged := append(append([]model.UserSpec{}, s.users...), toAdd...)
+	merged := mergeUsersByID(s.users, users)
+	toAdd, _ := kernel.UserDiff(s.users, merged)
+	// Reapply even when bookkeeping already matches: a repeated delta can
+	// reconcile an authenticator that still holds the previous credentials.
 	if err := s.reloadInboundsLocked(merged); err != nil {
 		return 0, err
 	}
@@ -457,8 +455,26 @@ func (s *SingBox) AddUsers(users []model.UserSpec) (int, error) {
 	return len(toAdd), nil
 }
 
-// RemoveUsers hot-swaps users out of running inbounds. Zero connection disruption
-// for remaining users.
+// mergeUsersByID preserves unaffected users and applies the last update per ID.
+// The returned slice never aliases either input.
+func mergeUsersByID(base, delta []model.UserSpec) []model.UserSpec {
+	merged := make([]model.UserSpec, 0, len(base)+len(delta))
+	index := make(map[int]int, len(base)+len(delta))
+	for _, users := range [][]model.UserSpec{base, delta} {
+		for _, u := range users {
+			if i, ok := index[u.ID]; ok {
+				merged[i] = u
+			} else {
+				index[u.ID] = len(merged)
+				merged = append(merged, u)
+			}
+		}
+	}
+	return merged
+}
+
+// RemoveUsers hot-swaps users out of running inbounds and revokes their live
+// connections without disrupting remaining users.
 func (s *SingBox) RemoveUsers(users []model.UserSpec) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -645,13 +661,15 @@ func (s *SingBox) CloseUserConnections(_ context.Context, uuid string) error {
 	return nil
 }
 
-// buildUserMap creates a UUID→userID mapping used by ConnTracker to attribute
-// connections to the correct user. All sing-box protocols use the user's UUID
-// as the inbound name/username, so this covers every protocol.
+// buildUserMap maps each identity an inbound reports as metadata.User to the
+// user ID, so ConnTracker can attribute connections and reject removed users.
+// Every protocol uses the user's UUID as name/username except naive, which
+// authenticates with the numeric user ID.
 func buildUserMap(users []model.UserSpec) map[string]int {
-	m := make(map[string]int, len(users))
+	m := make(map[string]int, 2*len(users))
 	for _, u := range users {
 		m[u.UUID] = u.ID
+		m[strconv.Itoa(u.ID)] = u.ID
 	}
 	return m
 }

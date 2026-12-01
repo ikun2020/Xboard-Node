@@ -162,7 +162,6 @@ func TestXraySetSpeedLimitFuncUsesPatchedCorePath(t *testing.T) {
 	}
 }
 
-
 func TestXrayCapabilities(t *testing.T) {
 	x := New(config.KernelConfig{Type: "xray"})
 	caps := x.Capabilities()
@@ -173,7 +172,6 @@ func TestXrayCapabilities(t *testing.T) {
 		t.Fatalf("unexpected force-close xray capabilities: %+v", caps)
 	}
 }
-
 
 func TestXrayUpdateBandwidthLimitsWritesPatchedCoreFeature(t *testing.T) {
 	inst := new(xrayCore.Instance)
@@ -189,7 +187,6 @@ func TestXrayUpdateBandwidthLimitsWritesPatchedCoreFeature(t *testing.T) {
 		t.Fatal("expected patched bandwidth feature to receive user limiter")
 	}
 }
-
 
 func TestXrayUpdateBandwidthLimitsUsesSpeedLimitFunc(t *testing.T) {
 	inst := new(xrayCore.Instance)
@@ -213,7 +210,6 @@ func TestXrayUpdateBandwidthLimitsUsesSpeedLimitFunc(t *testing.T) {
 	}
 }
 
-
 func TestXrayUpdateBandwidthLimitsFallsBackToUserSpeed(t *testing.T) {
 	inst := new(xrayCore.Instance)
 	bm := featurebandwidth.New()
@@ -228,7 +224,6 @@ func TestXrayUpdateBandwidthLimitsFallsBackToUserSpeed(t *testing.T) {
 		t.Fatal("expected fallback limiter derived from user speed")
 	}
 }
-
 
 func TestXrayUpdateUsersLimitOnlyRefreshesDispatcherAndBandwidth(t *testing.T) {
 	x := New(config.KernelConfig{Type: "xray"})
@@ -257,22 +252,41 @@ func TestXrayUpdateUsersLimitOnlyRefreshesDispatcherAndBandwidth(t *testing.T) {
 	}
 }
 
-func TestXrayRemoveUsersStopsKernelWhenLastUserRemoved(t *testing.T) {
-	x := New(config.KernelConfig{Type: "xray"})
-	x.instance = new(xrayCore.Instance)
-	ld := newTestDispatcher()
-	x.limitDispatcher = ld
-	x.users = []model.UserSpec{{ID: 1, UUID: "uuid-1"}}
-	x.running.Store(true)
-
-	removed, err := x.RemoveUsers([]model.UserSpec{{ID: 1, UUID: "uuid-1"}})
-	if err != nil {
-		t.Fatalf("RemoveUsers() error = %v", err)
-	}
-	if removed != 1 {
-		t.Fatalf("removed = %d, want 1", removed)
-	}
-	if x.IsRunning() {
-		t.Fatal("expected xray to stop when last user is removed")
+func TestXrayLastUserRevokedAndRestoredWithoutRestart(t *testing.T) {
+	for _, full := range []bool{false, true} {
+		t.Run(fmt.Sprintf("full=%v", full), func(t *testing.T) {
+			user := model.UserSpec{ID: 1, UUID: rotationOldUUID}
+			x, addr := newRotationXray(t, []model.UserSpec{user})
+			instance := x.instance
+			target := rotationEchoServer(t)
+			live := requireRotationEcho(t, addr, user.UUID, target)
+			var removed int
+			var err error
+			if full {
+				_, removed, err = x.UpdateUsers(nil)
+			} else {
+				removed, err = x.RemoveUsers([]model.UserSpec{{ID: user.ID}})
+			}
+			if err != nil || removed != 1 {
+				t.Fatalf("remove = %d, %v", removed, err)
+			}
+			if connEchoes(live) {
+				t.Fatal("last user's live connection survived revocation")
+			}
+			if !x.IsRunning() || x.instance != instance {
+				t.Fatal("empty user set must keep the kernel ready for restoration")
+			}
+			if c, err := openRotationEcho(addr, user.UUID, target); err == nil {
+				c.Close()
+				t.Fatal("removed user can still authenticate")
+			}
+			if _, err := x.AddUsers([]model.UserSpec{user}); err != nil {
+				t.Fatal(err)
+			}
+			requireRotationEcho(t, addr, user.UUID, target)
+			if x.instance != instance {
+				t.Fatal("restoring user restarted the kernel")
+			}
+		})
 	}
 }

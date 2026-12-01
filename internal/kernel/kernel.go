@@ -138,7 +138,9 @@ func UserDiff(oldUsers, newUsers []model.UserSpec) (toAdd, toRemove []model.User
 		}
 	}
 	for _, u := range oldUsers {
-		if _, exists := newMap[u.ID]; !exists {
+		// A changed UUID replaces an identity, even when the panel ID is stable.
+		// Backends keyed by user ID must remove the old account before adding it.
+		if next, exists := newMap[u.ID]; !exists || next.UUID != u.UUID {
 			toRemove = append(toRemove, u)
 		}
 	}
