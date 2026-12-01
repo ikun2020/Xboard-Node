@@ -7,22 +7,23 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/cedar2025/xboard-node/internal/model"
 	"github.com/gofrs/uuid/v5"
-	"github.com/sagernet/sing-box/option"
-	"github.com/sagernet/sing-box/transport/v2ray"
+	"github.com/sagernet/sing-box/transport/v2raygrpc"
 	"github.com/sagernet/sing-vmess"
 	"github.com/sagernet/sing-vmess/vless"
 	"github.com/sagernet/sing/common/logger"
 	singM "github.com/sagernet/sing/common/metadata"
-	N "github.com/sagernet/sing/common/network"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/mux"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 )
 
 func TestVLESSRevocationOnSharedGRPCTransport(t *testing.T) {
@@ -33,17 +34,27 @@ func TestVLESSRevocationOnSharedGRPCTransport(t *testing.T) {
 	s, port, target := startVLESSTransportNode(t, users, "grpc")
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	client, err := v2ray.NewClientTransport(ctx, N.SystemDialer, singM.ParseSocksaddrHostPort("127.0.0.1", uint16(port)), option.V2RayTransportOptions{Type: "grpc"}, nil)
+	var sockets atomic.Int32
+	client, err := grpc.NewClient(fmt.Sprintf("passthrough:///127.0.0.1:%d", port),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithContextDialer(func(ctx context.Context, address string) (net.Conn, error) {
+			sockets.Add(1)
+			return (&net.Dialer{}).DialContext(ctx, "tcp", address)
+		}))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer client.Close()
+	gun := v2raygrpc.NewGunServiceClient(client).(v2raygrpc.GunServiceCustomNameClient)
 	dial := func(user string) net.Conn {
 		t.Helper()
-		raw, err := client.DialContext(ctx)
+		streamCtx, stop := context.WithCancelCause(ctx)
+		t.Cleanup(func() { stop(nil) })
+		rpc, err := gun.TunCustomName(streamCtx, "")
 		if err != nil {
 			t.Fatal(err)
 		}
+		raw := v2raygrpc.NewGRPCConn(rpc, stop)
 		vc, err := vless.NewClient(user, "", logger.NOP())
 		if err != nil {
 			t.Fatal(err)
@@ -63,7 +74,7 @@ func TestVLESSRevocationOnSharedGRPCTransport(t *testing.T) {
 		t.Fatal(err)
 	}
 	var one [1]byte
-	if _, err := old.Read(one[:]); !errors.Is(err, io.EOF) {
+	if _, err := old.Read(one[:]); !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
 		t.Fatalf("gRPC stream did not close: %v", err)
 	}
 	if err := echoUUIDHotSync(kept); err != nil {
@@ -73,6 +84,9 @@ func TestVLESSRevocationOnSharedGRPCTransport(t *testing.T) {
 		t.Fatal(err)
 	}
 	dial(users[0].UUID)
+	if got := sockets.Load(); got != 1 {
+		t.Fatalf("opened %d TCP connections, want one shared HTTP/2 connection", got)
+	}
 }
 
 func TestVLESSRevocationClosesMuxTransport(t *testing.T) {
