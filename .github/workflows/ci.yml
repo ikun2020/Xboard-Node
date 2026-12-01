@@ -1,6 +1,7 @@
 name: CI
 
 on:
+  workflow_dispatch:
   push:
     branches: [main, master, dev]
     tags: ["v*"]
@@ -120,7 +121,9 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'dev' }}
+          target_commitish: ${{ github.sha }}
           make_latest: ${{ startsWith(github.ref, 'refs/tags/') }}
+          fail_on_unmatched_files: true
           files: |
             dist/xboard-node-linux-amd64
             dist/xboard-node-linux-arm64
