@@ -127,7 +127,7 @@ func TestAddUsersFailedHotSyncKeepsBookkeeping(t *testing.T) {
 func TestMergeUsersByIDDeduplicatesWithoutMutatingInputs(t *testing.T) {
 	base := []model.UserSpec{{ID: 1, UUID: "old"}, {ID: 2, UUID: "stable"}}
 	delta := []model.UserSpec{{ID: 1, UUID: "intermediate"}, {ID: 3, UUID: "new"}, {ID: 1, UUID: "final", SpeedLimit: 8}}
-	got := kernel.MergeUsersByID(base, delta)
+	got := mergeUsersByID(base, delta)
 	want := []model.UserSpec{delta[2], base[1], delta[1]}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("merged = %v, want %v", got, want)

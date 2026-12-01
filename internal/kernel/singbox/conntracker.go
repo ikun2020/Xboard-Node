@@ -520,26 +520,6 @@ func (t *ConnTracker) CloseByUUID(uuid string) int {
 	return len(targets)
 }
 
-// CloseByUser force-closes active connections on the managed inbound matching
-// the exact metadata.User key (such as numeric user IDs for naive).
-func (t *ConnTracker) CloseByUser(user string) int {
-	if user == "" {
-		return 0
-	}
-	t.usersMu.RLock()
-	var targets []io.Closer
-	for _, ref := range t.connMap {
-		if ref.managed && ref.user == user {
-			targets = append(targets, ref.conn)
-		}
-	}
-	t.usersMu.RUnlock()
-	for _, conn := range targets {
-		conn.Close()
-	}
-	return len(targets)
-}
-
 // ActiveCount returns the total number of active connections.
 func (t *ConnTracker) ActiveCount() int {
 	t.usersMu.RLock()

@@ -146,39 +146,3 @@ func UserDiff(oldUsers, newUsers []model.UserSpec) (toAdd, toRemove []model.User
 	}
 	return
 }
-
-// MergeUsersByID preserves unaffected users and applies the last update per ID.
-// The returned slice never aliases either input.
-func MergeUsersByID(base, delta []model.UserSpec) []model.UserSpec {
-	merged := make([]model.UserSpec, 0, len(base)+len(delta))
-	index := make(map[int]int, len(base)+len(delta))
-	for _, users := range [][]model.UserSpec{base, delta} {
-		for _, u := range users {
-			if i, ok := index[u.ID]; ok {
-				merged[i] = u
-			} else {
-				index[u.ID] = len(merged)
-				merged = append(merged, u)
-			}
-		}
-	}
-	return merged
-}
-
-// RotatedUserIDs returns panel user IDs present in both toRemove and toAdd.
-func RotatedUserIDs(toAdd, toRemove []model.UserSpec) []int {
-	if len(toAdd) == 0 || len(toRemove) == 0 {
-		return nil
-	}
-	removed := make(map[int]struct{}, len(toRemove))
-	for _, u := range toRemove {
-		removed[u.ID] = struct{}{}
-	}
-	var ids []int
-	for _, u := range toAdd {
-		if _, ok := removed[u.ID]; ok {
-			ids = append(ids, u.ID)
-		}
-	}
-	return ids
-}

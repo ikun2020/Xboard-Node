@@ -195,21 +195,3 @@ func TestConnTrackerCloseByUUIDClosesTCPUDPAndNumericIdentity(t *testing.T) {
 		t.Fatal("force-close did not release connection bookkeeping")
 	}
 }
-
-func TestConnTrackerCloseByUserTargetsExactNumericIdentity(t *testing.T) {
-	tracker := NewConnTracker(0)
-	tracker.SetManagedInbound(testManagedInbound)
-	tracker.SetUserMap(buildUserMap([]model.UserSpec{{ID: 7, UUID: "uuid-7-new"}, {ID: 8, UUID: "uuid-8"}}))
-
-	rotated := &testConn{}
-	kept := &testConn{}
-	tracker.RoutedConnection(context.Background(), rotated, managedInboundContext("7", "1.1.1.1"), nil, nil)
-	tracker.RoutedConnection(context.Background(), kept, managedInboundContext("8", "2.2.2.2"), nil, nil)
-
-	if n := tracker.CloseByUser("7"); n != 1 {
-		t.Fatalf("CloseByUser(\"7\") = %d, want 1", n)
-	}
-	if !rotated.closed || kept.closed {
-		t.Fatal("CloseByUser did not isolate the rotated user's numeric connection")
-	}
-}

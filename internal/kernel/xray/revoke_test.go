@@ -86,60 +86,6 @@ func TestXrayRemovedUserLosesMuxSession(t *testing.T) {
 	dialThrough(t, keptMux)
 }
 
-func TestXrayUUIDRotationRevokesOldSession(t *testing.T) {
-	for _, mode := range []string{"full", "delta"} {
-		t.Run(mode, func(t *testing.T) {
-			initial := model.UserSpec{ID: 1, UUID: rotationOldUUID}
-			kept := model.UserSpec{ID: 2, UUID: rotationOtherUUID}
-			target := rotationEchoServer(t)
-			x, addr := newRotationXray(t, []model.UserSpec{initial, kept})
-			instance := x.instance
-
-			oldConn := requireRotationEcho(t, addr, initial.UUID, target)
-			oldMux := startMuxClient(t, addr, initial.UUID, target)
-			oldMuxStream := dialThrough(t, oldMux)
-			keptConn := requireRotationEcho(t, addr, kept.UUID, target)
-
-			rotated := model.UserSpec{ID: 1, UUID: rotationNewUUID}
-			if mode == "full" {
-				added, removed, err := x.UpdateUsers([]model.UserSpec{rotated, kept})
-				if err != nil || added != 1 || removed != 1 {
-					t.Fatalf("UpdateUsers = (%d, %d, %v), want (1, 1, nil)", added, removed, err)
-				}
-			} else {
-				added, err := x.AddUsers([]model.UserSpec{rotated})
-				if err != nil || added != 1 {
-					t.Fatalf("AddUsers = (%d, %v), want (1, nil)", added, err)
-				}
-			}
-			if x.instance != instance {
-				t.Fatal("UUID rotation restarted the xray instance")
-			}
-
-			if connEchoes(oldConn) {
-				t.Error("rotated user's old connection still relays traffic")
-			}
-			if connEchoes(oldMuxStream) {
-				t.Error("rotated user's old mux stream still relays traffic")
-			}
-			if c, err := net.DialTimeout("tcp", oldMux, time.Second); err == nil {
-				defer c.Close()
-				if connEchoes(c) {
-					t.Error("rotated user opened a new sub-stream on the old mux session")
-				}
-			}
-			if c, err := openRotationEcho(addr, initial.UUID, target); err == nil {
-				c.Close()
-				t.Error("old UUID can still authenticate")
-			}
-			requireRotationEcho(t, addr, rotated.UUID, target)
-			if !connEchoes(keptConn) {
-				t.Error("unrelated user's live connection was disrupted")
-			}
-		})
-	}
-}
-
 // startMuxClient runs an Xray client whose local tunnel inbound forwards to
 // target through a mux-enabled VLESS outbound, so every local connection is a
 // sub-stream of one authenticated VLESS connection. It returns the local
